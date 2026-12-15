@@ -142,6 +142,9 @@ def scan_subnet(self, subnet_task_id: int) -> None:
                 settings.SCAN_PORTS,
                 settings.VERSION_BATCH_SIZE,
                 settings.VERSION_TIMEOUT_SECONDS,
+                os_detect=settings.SCAN_OS,
+                raw_ok=reliable,
+                os_min_accuracy=settings.OS_MIN_ACCURACY,
             ):
                 merged = by_ip.setdefault(h["ip"], {**h, "ports": []})
                 merged["ports"] = h["ports"]  # version-detect results win

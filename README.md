@@ -9,10 +9,10 @@ application**.
 - You submit a target CIDR — **up to a /16**.
 - The target is expanded into **/24 units** and the scanner processes **exactly one /24 at a time**
   (a /16 = 256 sequential rounds — resumable, cancellable, and polite to the network).
-- Each round: **ping sweep** to find live hosts, then **version detection** (`-sV`) against those
-  hosts. Results are upserted into the IP asset inventory.
+- Each round: **ping sweep** to find live hosts, then **version + OS detection** (`-sV -O`) against
+  those hosts. Results are upserted into the IP asset inventory.
 - The web dashboard shows the inventory (IP, MAC, vendor, hostname, services, OS, first/last
-  seen, alive state) and live scan progress per /24.
+  seen, alive state), live scan progress per /24, and **CSV export** of the filtered inventory.
 
 ## Architecture
 
@@ -25,7 +25,7 @@ application**.
 │  api (FastAPI)          worker (Celery + Nmap, concurrency 1)        │
 │  · auth / scans /        · scan_subnet(task) — one /24 per task      │
 │    assets / stats   ──►  · phase 1: nmap -sn (ping sweep)            │
-│  enqueues first /24      · phase 2: nmap -sV on live hosts           │
+│  enqueues first /24      · phase 2: nmap -sV -O on live hosts        │
 │                          · chains next /24 after each finish         │
 └──────────────┬──────────────────┬────────────────────────────────────┘
                │                  │ redis (job queue)
@@ -63,6 +63,8 @@ Open **http://localhost:8080** and sign in with `ADMIN_USERNAME` / `ADMIN_PASSWO
 | `PING_TIMEOUT_SECONDS` | `600` | Wall-clock cap for the ping sweep of one /24 |
 | `VERSION_TIMEOUT_SECONDS` | `1200` | Wall-clock cap for one version-detect batch |
 | `VERSION_BATCH_SIZE` | `25` | Live hosts per `nmap -sV` invocation |
+| `SCAN_OS` | `true` | Also run OS fingerprinting (`-O`) in the version pass. Requires raw sockets, so it is skipped automatically on the TCP-connect fallback (e.g. Docker Desktop for Windows) |
+| `OS_MIN_ACCURACY` | `70` | Drop Nmap OS guesses reported below this confidence; matches are stored with their accuracy, e.g. `Linux 5.3 (89%)` |
 
 ## API
 
@@ -77,6 +79,7 @@ All endpoints under `/api`; authenticated with `Authorization: Bearer <token>`
 | GET | `/api/scans` · `/api/scans/{id}` | Job list / detail incl. every subnet task |
 | POST | `/api/scans/{id}/cancel` | Cancel; pending /24s are skipped |
 | GET | `/api/assets?q=&alive=&limit=&offset=` | Inventory search |
+| GET | `/api/assets/export?q=&alive=` | Download inventory as CSV (honours filters) |
 | GET | `/api/assets/{id}` | Asset with full port/service list |
 | GET | `/api/stats` | Dashboard counters |
 

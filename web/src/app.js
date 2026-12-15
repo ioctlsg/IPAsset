@@ -118,6 +118,27 @@ function renderStats(s) {
 }
 
 $("#asset-refresh").addEventListener("click", refreshAssets);
+$("#asset-export").addEventListener("click", async () => {
+  // Authenticated download: fetch the CSV as a blob, then hand it to the browser.
+  const q = encodeURIComponent($("#asset-search").value.trim());
+  const alive = $("#asset-alive").value;
+  const params = `${q ? "?q=" + q : ""}${alive ? (q ? "&" : "?") + "alive=" + alive : ""}`;
+  try {
+    const res = await fetch("/api/assets/export" + params, {
+      headers: { Authorization: "Bearer " + token },
+    });
+    if (!res.ok) throw new Error("Export failed (" + res.status + ")");
+    const blob = await res.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download =
+      res.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1] || "ipasset-assets.csv";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  } catch (err) {
+    console.error(err);
+  }
+});
 $("#asset-search").addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
     page = 0;

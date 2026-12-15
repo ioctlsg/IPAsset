@@ -55,7 +55,7 @@ def _run(args: list[str], timeout: int) -> ET.Element:
             pass
 
 
-def _hosts_from_root(root: ET.Element) -> list[dict]:
+def _hosts_from_root(root: ET.Element, os_min_accuracy: int = 0) -> list[dict]:
     """Flatten nmap XML into host dicts."""
     hosts: list[dict] = []
     for host in root.findall("host"):
@@ -71,9 +71,20 @@ def _hosts_from_root(root: ET.Element) -> list[dict]:
         hn = host.find("hostnames/hostname")
         if hn is not None:
             hostname = hn.get("name")
-        osm = host.find("os/osmatch")
-        if osm is not None:
-            os_guess = osm.get("name")
+        # Only keep OS guesses nmap is reasonably confident about
+        best_acc = -1
+        for osm in host.findall("os/osmatch"):
+            try:
+                acc = int(osm.get("accuracy", "0"))
+            except ValueError:
+                acc = 0
+            if acc > best_acc:
+                best_acc, os_guess = acc, osm.get("name")
+        if best_acc >= 0 and os_guess is not None:
+            if best_acc >= os_min_accuracy:
+                os_guess = f"{os_guess} ({best_acc}%)" if best_acc < 100 else os_guess
+            else:
+                os_guess = None
         ports = []
         for port in host.findall("ports/port"):
             state = port.find("state")
@@ -116,12 +127,29 @@ def discover(subnet: str, timing: str, timeout: int) -> tuple[list[dict], bool]:
         return [h for h in _hosts_from_root(root) if any(p["state"] == "open" for p in h["ports"])], False
 
 
-def version_detect(ips: list[str], timing: str, ports_spec: str, batch_size: int, timeout: int) -> list[dict]:
-    """Phase 2: service/version detection against live hosts, in batches."""
+def version_detect(
+    ips: list[str],
+    timing: str,
+    ports_spec: str,
+    batch_size: int,
+    timeout: int,
+    os_detect: bool = False,
+    raw_ok: bool = True,
+    os_min_accuracy: int = 0,
+) -> list[dict]:
+    """Phase 2: service/version detection against live hosts, in batches.
+
+    os_detect=True adds `-O` (TCP/IP-stack fingerprinting) to the same pass.
+    Nmap refuses `-O` on connect scans, so OS detection only engages when
+    raw_ok=True — i.e. the ping sweep proved raw sockets work, and we let
+    Nmap use its default SYN scan instead of forcing -sT.
+    """
     results: list[dict] = []
     port_args = ["--top-ports", ports_spec.split("-", 1)[1]] if ports_spec.startswith("top-") else ["-p", ports_spec]
+    scan_args = [] if raw_ok else ["-sT"]
+    os_args = ["-O"] if os_detect and raw_ok else []
     for i in range(0, len(ips), batch_size):
         batch = ips[i : i + batch_size]
-        root = _run(["-Pn", "-sV", "-sT", "-T" + timing, *port_args, *batch], timeout)
-        results.extend(_hosts_from_root(root))
+        root = _run(["-Pn", "-sV", "-T" + timing, *port_args, *scan_args, *os_args, *batch], timeout)
+        results.extend(_hosts_from_root(root, os_min_accuracy))
     return results

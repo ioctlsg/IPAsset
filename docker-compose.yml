@@ -61,6 +61,8 @@ services:
       PING_TIMEOUT_SECONDS: ${PING_TIMEOUT_SECONDS:-600}
       VERSION_TIMEOUT_SECONDS: ${VERSION_TIMEOUT_SECONDS:-1200}
       VERSION_BATCH_SIZE: ${VERSION_BATCH_SIZE:-25}
+      SCAN_OS: ${SCAN_OS:-true}
+      OS_MIN_ACCURACY: ${OS_MIN_ACCURACY:-70}
     depends_on:
       db:
         condition: service_healthy

@@ -1,4 +1,8 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+import csv
+import datetime
+import io
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from ..db import query
 from ..deps import current_user
@@ -6,7 +10,7 @@ from ..deps import current_user
 router = APIRouter(prefix="/assets", tags=["assets"])
 
 SELECT_ASSETS = """
-SELECT a.id, a.ip::text AS ip, a.mac, a.vendor, a.hostname, a.os_guess,
+SELECT a.id, host(a.ip) AS ip, a.mac, a.vendor, a.hostname, a.os_guess,
        a.alive, a.first_seen, a.last_seen,
        COALESCE(
            string_agg(
@@ -50,10 +54,45 @@ def list_assets(
     return {"total": total, "items": rows}
 
 
+@router.get("/export")
+def export_assets(
+    user: dict = Depends(current_user),
+    q: str | None = None,
+    alive: bool | None = None,
+):
+    """Download the inventory as CSV. Honours the same filters as the list view."""
+    where, params = _where(q, alive)
+    rows = query(f"{SELECT_ASSETS} {where} GROUP BY a.id ORDER BY a.ip::inet", params)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["ip", "mac", "vendor", "hostname", "os", "alive", "services", "first_seen", "last_seen"])
+    for a in rows:
+        writer.writerow(
+            [
+                a["ip"],
+                a["mac"] or "",
+                a["vendor"] or "",
+                a["hostname"] or "",
+                a["os_guess"] or "",
+                "yes" if a["alive"] else "no",
+                a["services"] or "",
+                a["first_seen"].isoformat() if a["first_seen"] else "",
+                a["last_seen"].isoformat() if a["last_seen"] else "",
+            ]
+        )
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M")
+    # utf-8-sig BOM so Excel opens the file with correct encoding
+    return Response(
+        content=buf.getvalue().encode("utf-8-sig"),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="ipasset-assets-{stamp}.csv"'},
+    )
+
+
 @router.get("/{asset_id}")
 def get_asset(asset_id: int, user: dict = Depends(current_user)):
     asset = query(
-        "SELECT id, ip::text AS ip, mac, vendor, hostname, os_guess, alive, first_seen, last_seen, last_job_id"
+        "SELECT id, host(ip) AS ip, mac, vendor, hostname, os_guess, alive, first_seen, last_seen, last_job_id"
         " FROM ip_assets WHERE id = %s",
         (asset_id,),
         one=True,
