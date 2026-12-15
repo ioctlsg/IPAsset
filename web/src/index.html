@@ -35,6 +35,10 @@
   <main id="view-assets" class="hidden">
     <section class="stats" id="stats"></section>
     <section class="toolbar">
+      <div class="viewtoggle">
+        <button id="mode-subnets" class="active">By subnet</button>
+        <button id="mode-list">All assets</button>
+      </div>
       <input id="asset-search" placeholder="Search IP, hostname, MAC, vendor…">
       <select id="asset-alive">
         <option value="">All assets</option>
@@ -44,11 +48,35 @@
       <button id="asset-refresh" class="ghost">Refresh</button>
       <button id="asset-export" class="ghost">Export CSV</button>
     </section>
-    <section class="card table-wrap">
+    <p id="subnet-crumb" class="crumb hidden"></p>
+    <section id="subnets-wrap" class="card table-wrap">
+      <table id="subnets-table">
+        <thead><tr>
+          <th class="sortable" data-snet="subnet">Subnet <span class="arr"></span></th>
+          <th class="sortable" data-snet="alive">Alive <span class="arr"></span></th>
+          <th class="sortable" data-snet="total">Assets <span class="arr"></span></th>
+          <th class="sortable" data-snet="last_seen">Last seen <span class="arr"></span></th>
+          <th></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="pager">
+        <button id="snet-prev" class="ghost">‹ Prev</button>
+        <span id="snet-info"></span>
+        <button id="snet-next" class="ghost">Next ›</button>
+      </div>
+    </section>
+    <section id="assets-wrap" class="card table-wrap hidden">
       <table id="assets-table">
         <thead><tr>
-          <th>IP</th><th>MAC</th><th>Vendor</th><th>Hostname</th>
-          <th>Services</th><th>OS</th><th>Alive</th><th>Last seen</th>
+          <th class="sortable" data-sort="ip">IP <span class="arr"></span></th>
+          <th>MAC</th>
+          <th class="sortable" data-sort="vendor">Vendor <span class="arr"></span></th>
+          <th class="sortable" data-sort="hostname">Hostname <span class="arr"></span></th>
+          <th>Services</th>
+          <th class="sortable" data-sort="os">OS <span class="arr"></span></th>
+          <th>Alive</th>
+          <th class="sortable" data-sort="last_seen">Last seen <span class="arr"></span></th>
         </tr></thead>
         <tbody></tbody>
       </table>

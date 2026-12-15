@@ -109,6 +109,17 @@ tbody tr:hover { background: rgba(77, 163, 255, 0.06); }
 
 .pager { display: flex; align-items: center; gap: 14px; padding: 12px 14px; justify-content: center; }
 
+.viewtoggle { display: flex; }
+.viewtoggle button { border-radius: 8px 0 0 8px; }
+.viewtoggle button + button { border-radius: 0 8px 8px 0; border-left: none; }
+.viewtoggle button.active { background: var(--accent); border-color: var(--accent); color: #06121f; }
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover { color: var(--accent); }
+.arr { font-size: 0.7rem; }
+tr.clickable { cursor: pointer; }
+.strong { font-weight: 600; }
+.crumb { margin: 0 0 12px; color: var(--muted); display: flex; align-items: center; gap: 10px; }
+
 .subnet-grid { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip {
   font-family: Consolas, monospace;

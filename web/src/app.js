@@ -36,7 +36,7 @@ function show(view) {
   if (!token) return;
   $("#view-" + view).classList.remove("hidden");
   $$(".tab").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
-  if (view === "assets") refreshAssets();
+  if (view === "assets") refreshAssetView();
   if (view === "scans") refreshScans();
 }
 
@@ -67,22 +67,99 @@ $("#login-form").addEventListener("submit", async (e) => {
 $("#logout").addEventListener("click", logout);
 $$(".tab").forEach((b) => b.addEventListener("click", () => show(b.dataset.view)));
 
-/* ---------- assets ---------- */
+/* ---------- assets (subnet-grouped landing + flat list) ---------- */
+let mode = localStorage.getItem("ipasset_mode") || "subnets"; // 'subnets' | 'list'
+let subnetFilter = null;
+let sort = "last_seen", dir = "desc";
+let snetPage = 0, snetSort = "ip", snetDir = "asc";
+
 function fmtTime(s) {
   return s ? new Date(s).toLocaleString() : "";
 }
 function badge(ok, textYes, textNo) {
   return `<span class="badge ${ok ? "ok" : "off"}">${ok ? textYes : textNo}</span>`;
 }
-
-async function refreshAssets() {
-  stopPolling();
+function filters() {
   const q = encodeURIComponent($("#asset-search").value.trim());
   const alive = $("#asset-alive").value;
-  const params = `?limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}${q ? "&q=" + q : ""}${alive ? "&alive=" + alive : ""}`;
+  let s = "";
+  if (q) s += "&q=" + q;
+  if (alive) s += "&alive=" + alive;
+  return s;
+}
+function setArrows(tableSel, active) {
+  document.querySelectorAll(tableSel + " th .arr").forEach((el) => (el.textContent = ""));
+  const th = document.querySelector(`${tableSel} th[data-sort="${active.key}"], ${tableSel} th[data-snet="${active.key}"]`);
+  if (th) th.querySelector(".arr").textContent = active.dir === "asc" ? "▲" : "▼";
+}
+
+function setModeButtons() {
+  $("#mode-subnets").classList.toggle("active", mode === "subnets" && !subnetFilter);
+  $("#mode-list").classList.toggle("active", mode === "list" || !!subnetFilter);
+}
+
+function refreshAssetView() {
+  stopPolling();
+  const grouped = mode === "subnets" && !subnetFilter;
+  $("#subnets-wrap").classList.toggle("hidden", !grouped);
+  $("#assets-wrap").classList.toggle("hidden", grouped);
+  const crumb = $("#subnet-crumb");
+  if (subnetFilter) {
+    crumb.classList.remove("hidden");
+    crumb.innerHTML = `Assets in <b class="mono">${subnetFilter}</b> <button class="ghost" id="crumb-back">← all subnets</button>`;
+    $("#crumb-back").onclick = () => {
+      subnetFilter = null;
+      mode = "subnets";
+      setModeButtons();
+      refreshAssetView();
+    };
+  } else {
+    crumb.classList.add("hidden");
+  }
+  api("/stats").then(renderStats).catch(() => {});
+  if (grouped) refreshSubnets();
+  else refreshAssets();
+}
+
+async function refreshSubnets() {
   try {
-    const [data, stats] = await Promise.all([api("/assets" + params), api("/stats")]);
-    renderStats(stats);
+    const data = await api(
+      `/assets/subnets?limit=${PAGE_SIZE}&offset=${snetPage * PAGE_SIZE}&sort=${snetSort}&dir=${snetDir}${filters()}`
+    );
+    const tbody = $("#subnets-table tbody");
+    tbody.innerHTML = data.items
+      .map(
+        (s) => `<tr class="clickable" data-subnet="${s.subnet}">
+        <td class="mono strong">${s.subnet}</td>
+        <td>${s.alive} / ${s.total}</td>
+        <td>${s.total}</td>
+        <td class="small">${fmtTime(s.last_seen)}</td>
+        <td><button class="ghost">View →</button></td>
+      </tr>`
+      )
+      .join("");
+    tbody.querySelectorAll("tr").forEach((tr) =>
+      tr.addEventListener("click", () => {
+        subnetFilter = tr.dataset.subnet;
+        page = 0;
+        setModeButtons();
+        refreshAssetView();
+      })
+    );
+    const pages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
+    $("#snet-info").textContent = `${data.total} subnets — page ${snetPage + 1} / ${pages}`;
+    setArrows("#subnets-table", { key: snetSort, dir: snetDir });
+  } catch (err) {
+    console.error(err);
+  }
+}
+
+async function refreshAssets() {
+  try {
+    const sub = subnetFilter ? "&subnet=" + encodeURIComponent(subnetFilter) : "";
+    const data = await api(
+      `/assets?limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}&sort=${sort}&dir=${dir}${sub}${filters()}`
+    );
     const tbody = $("#assets-table tbody");
     tbody.innerHTML = data.items
       .map(
@@ -100,6 +177,7 @@ async function refreshAssets() {
       .join("");
     const pages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
     $("#page-info").textContent = `${data.total} assets — page ${page + 1} / ${pages}`;
+    setArrows("#assets-table", { key: sort, dir });
   } catch (err) {
     console.error(err);
   }
@@ -117,14 +195,83 @@ function renderStats(s) {
     .join("");
 }
 
-$("#asset-refresh").addEventListener("click", refreshAssets);
+$("#mode-subnets").addEventListener("click", () => {
+  mode = "subnets";
+  subnetFilter = null;
+  snetPage = 0;
+  localStorage.setItem("ipasset_mode", mode);
+  setModeButtons();
+  refreshAssetView();
+});
+$("#mode-list").addEventListener("click", () => {
+  mode = "list";
+  subnetFilter = null;
+  page = 0;
+  localStorage.setItem("ipasset_mode", mode);
+  setModeButtons();
+  refreshAssetView();
+});
+
+document.querySelectorAll("#assets-table th[data-sort]").forEach((th) =>
+  th.addEventListener("click", () => {
+    const key = th.dataset.sort;
+    if (sort === key) dir = dir === "asc" ? "desc" : "asc";
+    else {
+      sort = key;
+      dir = key === "ip" ? "asc" : "desc";
+    }
+    refreshAssets();
+  })
+);
+document.querySelectorAll("#subnets-table th[data-snet]").forEach((th) =>
+  th.addEventListener("click", () => {
+    const key = th.dataset.snet;
+    if (snetSort === key) snetDir = snetDir === "asc" ? "desc" : "asc";
+    else {
+      snetSort = key;
+      snetDir = "asc";
+    }
+    refreshSubnets();
+  })
+);
+
+$("#asset-refresh").addEventListener("click", refreshAssetView);
+$("#asset-search").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    page = snetPage = 0;
+    refreshAssetView();
+  }
+});
+$("#asset-alive").addEventListener("change", () => {
+  page = snetPage = 0;
+  refreshAssetView();
+});
+$("#page-prev").addEventListener("click", () => {
+  if (page > 0) {
+    page--;
+    refreshAssets();
+  }
+});
+$("#page-next").addEventListener("click", () => {
+  page++;
+  refreshAssets();
+});
+$("#snet-prev").addEventListener("click", () => {
+  if (snetPage > 0) {
+    snetPage--;
+    refreshSubnets();
+  }
+});
+$("#snet-next").addEventListener("click", () => {
+  snetPage++;
+  refreshSubnets();
+});
 $("#asset-export").addEventListener("click", async () => {
   // Authenticated download: fetch the CSV as a blob, then hand it to the browser.
-  const q = encodeURIComponent($("#asset-search").value.trim());
-  const alive = $("#asset-alive").value;
-  const params = `${q ? "?q=" + q : ""}${alive ? (q ? "&" : "?") + "alive=" + alive : ""}`;
+  let params = filters();
+  if (subnetFilter) params += (params ? "&" : "?") + "subnet=" + encodeURIComponent(subnetFilter);
   try {
-    const res = await fetch("/api/assets/export" + params, {
+    const res = await fetch("/api/assets/export" + (params ? "?" + params.replace(/^&/, "") : ""), {
       headers: { Authorization: "Bearer " + token },
     });
     if (!res.ok) throw new Error("Export failed (" + res.status + ")");
@@ -138,26 +285,6 @@ $("#asset-export").addEventListener("click", async () => {
   } catch (err) {
     console.error(err);
   }
-});
-$("#asset-search").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") {
-    page = 0;
-    refreshAssets();
-  }
-});
-$("#asset-alive").addEventListener("change", () => {
-  page = 0;
-  refreshAssets();
-});
-$("#page-prev").addEventListener("click", () => {
-  if (page > 0) {
-    page--;
-    refreshAssets();
-  }
-});
-$("#page-next").addEventListener("click", () => {
-  page++;
-  refreshAssets();
 });
 
 /* ---------- scans ---------- */

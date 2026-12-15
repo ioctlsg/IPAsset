@@ -52,7 +52,11 @@ Open **http://localhost:8080** and sign in with `ADMIN_USERNAME` / `ADMIN_PASSWO
 
 1. **Scans** tab → enter a target (e.g. `192.168.1.0/24` or `10.0.0.0/16`) → *Start scan*.
 2. Watch per-/24 progress chips turn green.
-3. **Assets** tab → the inventory: search by IP / hostname / MAC / vendor.
+3. **Assets** tab → the inventory. The default landing groups assets **by /24 subnet**
+   (alive/total counts per subnet) so thousands of hosts stay navigable; click any subnet
+   to drill into its hosts, use the search box to filter everywhere, click column headers
+   to sort (IP sorts numerically, not alphabetically), or switch to the flat *All assets*
+   view. **Export CSV** always exports exactly what the current filters show.
 
 ## Scan tuning (`.env`)
 
@@ -78,8 +82,9 @@ All endpoints under `/api`; authenticated with `Authorization: Bearer <token>`
 | POST | `/api/scans` | `{"target": "10.0.0.0/16"}` — expand & queue /24 tasks |
 | GET | `/api/scans` · `/api/scans/{id}` | Job list / detail incl. every subnet task |
 | POST | `/api/scans/{id}/cancel` | Cancel; pending /24s are skipped |
-| GET | `/api/assets?q=&alive=&limit=&offset=` | Inventory search |
-| GET | `/api/assets/export?q=&alive=` | Download inventory as CSV (honours filters) |
+| GET | `/api/assets?q=&alive=&subnet=&sort=&dir=&limit=&offset=` | Inventory search. `sort`: `ip` (numeric), `last_seen`, `first_seen`, `hostname`, `vendor`, `os`; `dir`: `asc`/`desc` |
+| GET | `/api/assets/subnets?q=&alive=&sort=&dir=` | Inventory grouped by /24 (subnet, alive/total counts, last seen) — the dashboard's landing view |
+| GET | `/api/assets/export?q=&alive=&subnet=` | Download inventory as CSV (honours filters) |
 | GET | `/api/assets/{id}` | Asset with full port/service list |
 | GET | `/api/stats` | Dashboard counters |
 
