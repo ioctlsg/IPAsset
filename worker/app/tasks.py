@@ -66,6 +66,37 @@ def _upsert_assets(job_id: int, hosts: list[dict]) -> int:
     return seen
 
 
+def _suppressed_ips() -> set[str]:
+    """Addresses to keep out of the inventory, loaded once per /24 sweep."""
+    try:
+        return {r["ip"] for r in query("SELECT host(ip) AS ip FROM suppressed_ips")}
+    except Exception:
+        # An existing database only gains this table when the API next starts.
+        # Scanning must not stop over it, so degrade to "nothing is suppressed".
+        log.warning("Could not load suppressed_ips; ignoring the suppression list")
+        return set()
+
+
+def _note_suppressed(hidden: list[dict]) -> None:
+    """Record that ignored addresses are still answering.
+
+    Suppression is silently permanent, so an entry that keeps being detected is
+    probably no longer a phantom but a real device that inherited the address.
+    The Suppressed panel surfaces that instead of hiding it forever.
+    """
+    if not hidden:
+        return
+    try:
+        for h in hidden:
+            execute(
+                "UPDATE suppressed_ips SET last_detected_at = now(),"
+                " detected_count = detected_count + 1 WHERE ip = %s::inet",
+                (h["ip"],),
+            )
+    except Exception:
+        log.warning("Could not record %d suppressed detections; is suppressed_ips missing?", len(hidden))
+
+
 def _mark_unseen_dead(subnet: str, seen_ips: list[str]) -> None:
     """After a reliable sweep, assets in this /24 we did not see are not alive."""
     execute(
@@ -134,6 +165,13 @@ def scan_subnet(self, subnet_task_id: int) -> None:
         hosts, reliable = discover(subnet, settings.SCAN_TIMING, settings.PING_TIMEOUT_SECONDS)
         by_ip = {h["ip"]: h for h in hosts}
 
+        # Apply the ignore list before the version pass, so a known phantom costs
+        # neither -sV/-O time nor an inventory row.
+        suppressed = _suppressed_ips()
+        hidden = [h for ip, h in by_ip.items() if ip in suppressed]
+        for h in hidden:
+            del by_ip[h["ip"]]
+
         live_ips = sorted(by_ip)
         if live_ips:
             for h in version_detect(
@@ -154,14 +192,30 @@ def scan_subnet(self, subnet_task_id: int) -> None:
 
         final_hosts = list(by_ip.values())
         _upsert_assets(job["id"], final_hosts)
+        _note_suppressed(hidden)
         if reliable:
-            _mark_unseen_dead(subnet, [h["ip"] for h in final_hosts])
+            # Hidden hosts still counted as seen: they answered, they are just
+            # not shown, so a suppressed row should not flip to down.
+            seen = [h["ip"] for h in final_hosts] + [h["ip"] for h in hidden]
+            _mark_unseen_dead(subnet, seen)
 
-        execute(
-            "UPDATE subnet_tasks SET status = 'done', live_hosts = %s, finished_at = now() WHERE id = %s",
-            (len(final_hosts), subnet_task_id),
+        try:
+            execute(
+                "UPDATE subnet_tasks SET status = 'done', live_hosts = %s, suppressed = %s,"
+                " finished_at = now() WHERE id = %s",
+                (len(final_hosts), len(hidden), subnet_task_id),
+            )
+        except Exception:
+            # The api adds this column on startup; a worker upgraded ahead of it
+            # must still record the sweep instead of failing the /24.
+            log.warning("subnet_tasks.suppressed unavailable; recording live_hosts only")
+            execute(
+                "UPDATE subnet_tasks SET status = 'done', live_hosts = %s, finished_at = now() WHERE id = %s",
+                (len(final_hosts), subnet_task_id),
+            )
+        log.info(
+            "Scanned %s: %d live hosts (%d hidden by suppression list)", subnet, len(final_hosts), len(hidden)
         )
-        log.info("Scanned %s: %d live hosts", subnet, len(final_hosts))
     except Exception as exc:
         log.exception("Scan of %s failed", subnet)
         try:

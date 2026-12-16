@@ -72,7 +72,7 @@ def get_scan(job_id: int, user: dict = Depends(current_user)):
     if not job:
         raise HTTPException(status_code=404, detail="Scan not found")
     job["subnets"] = query(
-        "SELECT id, subnet::text AS subnet, status, live_hosts, error, started_at, finished_at"
+        "SELECT id, subnet::text AS subnet, status, live_hosts, suppressed, error, started_at, finished_at"
         " FROM subnet_tasks WHERE job_id = %s ORDER BY subnet",
         (job_id,),
     )

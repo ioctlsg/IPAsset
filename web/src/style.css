@@ -133,3 +133,46 @@ tr.clickable { cursor: pointer; }
 .chip.running { border-color: var(--run); color: var(--run); }
 .chip.failed { border-color: var(--danger); color: var(--danger); }
 .chip.skipped { opacity: 0.5; }
+
+/* ---------- removal controls ---------- */
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button:disabled:hover { border-color: var(--line); }
+th.chk, td.chk { width: 34px; padding-right: 0; }
+th.act { width: 1%; white-space: nowrap; }
+.rowact { white-space: nowrap; }
+.rowact button { padding: 4px 10px; font-size: 0.82rem; }
+
+/* Confirmation line after a delete/prune: says exactly what left the inventory. */
+.result {
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: 8px;
+}
+
+.modal {
+  position: fixed;
+  inset: 0;
+  padding: 6vh 16px;
+  background: rgba(6, 10, 18, 0.72);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  overflow-y: auto;
+}
+.modal-box { width: 100%; max-width: 780px; max-height: 88vh; overflow-y: auto; }
+.modal-box h2 { margin: 0 0 12px; font-size: 1.15rem; }
+.modal-box .toolbar { margin-top: 14px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 18px; }
+/* Destructive confirmations must be acknowledged, not just clicked through. */
+.ack {
+  display: block;
+  margin-top: 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--muted);
+  cursor: pointer;
+}

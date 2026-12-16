@@ -19,9 +19,50 @@ def seed_admin() -> None:
         print(f"Seeded admin user '{settings.ADMIN_USERNAME}' from environment")
 
 
+# db/init/ only runs against a fresh data volume, so a database created before
+# this feature would never gain the removal tables. Re-applied on every boot;
+# keep in step with db/init/02-delete.sql — both statements are idempotent.
+REMOVAL_DDL = """
+CREATE TABLE IF NOT EXISTS suppressed_ips (
+    ip               INET PRIMARY KEY,
+    reason           TEXT,
+    source           TEXT NOT NULL DEFAULT 'manual'
+                     CHECK (source IN ('manual', 'phantom', 'retired')),
+    created_by       BIGINT REFERENCES users(id),
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_detected_at TIMESTAMPTZ,
+    detected_count   INT NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS deleted_assets (
+    id          BIGSERIAL PRIMARY KEY,
+    ip          INET NOT NULL,
+    mac         TEXT,
+    vendor      TEXT,
+    hostname    TEXT,
+    os_guess    TEXT,
+    services    TEXT,
+    first_seen  TIMESTAMPTZ,
+    last_seen   TIMESTAMPTZ,
+    last_job_id BIGINT,
+    deleted_by  BIGINT REFERENCES users(id),
+    deleted_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    reason      TEXT NOT NULL DEFAULT 'manual'
+                CHECK (reason IN ('manual', 'bulk', 'prune', 'suppress'))
+);
+CREATE INDEX IF NOT EXISTS deleted_assets_ip_idx ON deleted_assets (ip);
+CREATE INDEX IF NOT EXISTS deleted_assets_deleted_at_idx ON deleted_assets (deleted_at DESC);
+ALTER TABLE subnet_tasks ADD COLUMN IF NOT EXISTS suppressed INT NOT NULL DEFAULT 0;
+"""
+
+
+def ensure_removal_schema() -> None:
+    db.execute(REMOVAL_DDL)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_pool()
+    ensure_removal_schema()
     seed_admin()
     yield
 
@@ -46,4 +87,6 @@ def stats():
         "jobs_running": db.query("SELECT count(*) AS n FROM scan_jobs WHERE status = 'running'", one=True)["n"],
         "jobs_completed": db.query("SELECT count(*) AS n FROM scan_jobs WHERE status = 'completed'", one=True)["n"],
         "last_scan_at": db.query("SELECT max(finished_at) AS t FROM scan_jobs", one=True)["t"],
+        "suppressed_assets": db.query("SELECT count(*) AS n FROM suppressed_ips", one=True)["n"],
+        "removed_assets": db.query("SELECT count(*) AS n FROM deleted_assets", one=True)["n"],
     }

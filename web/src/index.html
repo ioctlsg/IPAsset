@@ -47,8 +47,13 @@
       </select>
       <button id="asset-refresh" class="ghost">Refresh</button>
       <button id="asset-export" class="ghost">Export CSV</button>
+      <button id="asset-delete" class="danger" disabled>Delete selected</button>
+      <button id="asset-prune" class="ghost">Prune stale…</button>
+      <button id="asset-suppressed" class="ghost">Ignored</button>
+      <button id="asset-removed" class="ghost">Removed</button>
     </section>
     <p id="subnet-crumb" class="crumb hidden"></p>
+    <p id="action-result" class="result hidden"></p>
     <section id="subnets-wrap" class="card table-wrap">
       <table id="subnets-table">
         <thead><tr>
@@ -69,6 +74,7 @@
     <section id="assets-wrap" class="card table-wrap hidden">
       <table id="assets-table">
         <thead><tr>
+          <th class="chk"><input type="checkbox" id="sel-all" title="Select the assets on this page"></th>
           <th class="sortable" data-sort="ip">IP <span class="arr"></span></th>
           <th>MAC</th>
           <th class="sortable" data-sort="vendor">Vendor <span class="arr"></span></th>
@@ -77,6 +83,7 @@
           <th class="sortable" data-sort="os">OS <span class="arr"></span></th>
           <th>Alive</th>
           <th class="sortable" data-sort="last_seen">Last seen <span class="arr"></span></th>
+          <th class="act">Actions</th>
         </tr></thead>
         <tbody></tbody>
       </table>
@@ -112,6 +119,19 @@
       <div id="subnet-list" class="subnet-grid"></div>
     </section>
   </main>
+
+  <!-- Modal: removal confirmations, prune, ignore list, removal history -->
+  <div id="modal" class="modal hidden">
+    <div class="modal-box card">
+      <h2 id="modal-title"></h2>
+      <div id="modal-body"></div>
+      <p id="modal-error" class="error"></p>
+      <div class="modal-actions">
+        <button id="modal-cancel" class="ghost">Close</button>
+        <button id="modal-ok" class="primary hidden">Confirm</button>
+      </div>
+    </div>
+  </div>
 
   <script src="/app.js"></script>
 </body>

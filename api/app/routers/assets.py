@@ -3,12 +3,19 @@ import datetime
 import io
 import ipaddress
 
+import psycopg2.extras
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel
 
-from ..db import query
+from ..db import execute, query, transaction
 from ..deps import current_user
 
 router = APIRouter(prefix="/assets", tags=["assets"])
+
+# Bulk deletes stay bounded; pruning a large stale inventory is a separate,
+# previewed operation so one mistyped request cannot empty the table.
+MAX_BULK_DELETE = 500
+MAX_REMOVAL_PREVIEW = 200
 
 # Whitelisted ORDER BY columns -> no injection surface
 SORTABLE = {
@@ -32,6 +39,143 @@ SELECT a.id, host(a.ip) AS ip, a.mac, a.vendor, a.hostname, a.os_guess,
 FROM ip_assets a
 LEFT JOIN asset_ports p ON p.asset_id = a.id
 """
+
+# Same shape as SELECT_ASSETS plus last_job_id, so a removal can be read,
+# snapshotted into deleted_assets and echoed back to the caller from one query.
+SELECT_FOR_REMOVAL = """
+SELECT a.id, host(a.ip) AS ip, a.mac, a.vendor, a.hostname, a.os_guess, a.alive,
+       a.first_seen, a.last_seen, a.last_job_id,
+       COALESCE(
+           string_agg(
+               CASE WHEN p.service IS NULL THEN p.port || '/' || p.protocol
+                    ELSE p.port || '/' || p.protocol || ' ' || p.service END,
+               ', ' ORDER BY p.port, p.protocol),
+           '') AS services
+FROM ip_assets a
+LEFT JOIN asset_ports p ON p.asset_id = a.id
+WHERE a.id = ANY(%s::bigint[])
+GROUP BY a.id
+ORDER BY a.ip::inet
+"""
+
+
+SELECT_DELETED = """
+SELECT d.id, host(d.ip) AS ip, d.mac, d.vendor, d.hostname, d.os_guess, d.services,
+       d.first_seen, d.last_seen, d.deleted_at, d.reason, u.username AS deleted_by
+FROM deleted_assets d
+LEFT JOIN users u ON u.id = d.deleted_by
+"""
+
+
+def _where_deleted(q: str | None) -> tuple[str, list]:
+    if not q:
+        return "", []
+    return (
+        "WHERE host(d.ip) ILIKE '%%' || %s || '%%' OR d.mac ILIKE '%%' || %s || '%%'"
+        " OR d.hostname ILIKE '%%' || %s || '%%' OR d.vendor ILIKE '%%' || %s || '%%'",
+        [q, q, q, q],
+    )
+
+
+class BulkDeleteRequest(BaseModel):
+    ids: list[int]
+
+
+class PruneRequest(BaseModel):
+    older_than_days: int = 30
+    # Pruning only touches assets a reliable sweep already flagged down unless
+    # the caller opts in explicitly; alive devices must be removed on purpose.
+    include_alive: bool = False
+
+
+class SuppressRequest(BaseModel):
+    ip: str
+    reason: str | None = None
+
+
+class ReasonRequest(BaseModel):
+    reason: str | None = None
+
+
+def _snapshot_removals(cur, rows: list[dict], reason: str, user_id: int) -> None:
+    for r in rows:
+        cur.execute(
+            """
+            INSERT INTO deleted_assets
+                (ip, mac, vendor, hostname, os_guess, services,
+                 first_seen, last_seen, last_job_id, deleted_by, reason)
+            VALUES (%s::inet, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                r["ip"], r["mac"], r["vendor"], r["hostname"], r["os_guess"], r["services"],
+                r["first_seen"], r["last_seen"], r["last_job_id"], user_id, reason,
+            ),
+        )
+
+
+def _suppress_cur(cur, ip: str, reason: str | None, user_id: int) -> None:
+    """Add an address to the ignore list, restarting its detection counters: a
+    fresh suppression should not inherit detections counted against the old one."""
+    cur.execute(
+        """
+        INSERT INTO suppressed_ips (ip, reason, source, created_by, last_detected_at, detected_count)
+        VALUES (%s::inet, %s, 'manual', %s, NULL, 0)
+        ON CONFLICT (ip) DO UPDATE SET
+            reason = EXCLUDED.reason,
+            source = EXCLUDED.source,
+            created_by = EXCLUDED.created_by,
+            last_detected_at = NULL,
+            detected_count = 0
+        """,
+        (ip, reason, user_id),
+    )
+
+
+def remove_assets(ids: list[int], reason: str, user_id: int) -> dict:
+    """Snapshot then delete, atomically. Returns the rows that were removed.
+
+    asset_ports rows follow via ON DELETE CASCADE, so no separate cleanup.
+    """
+    ids = sorted(set(int(i) for i in ids))
+    if not ids:
+        return {"deleted": 0, "items": []}
+    with transaction() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(SELECT_FOR_REMOVAL, (ids,))
+            rows = [dict(r) for r in cur.fetchall()]
+            if not rows:
+                return {"deleted": 0, "items": []}
+            _snapshot_removals(cur, rows, reason, user_id)
+            cur.execute(
+                "DELETE FROM ip_assets WHERE id = ANY(%s::bigint[]) RETURNING id",
+                ([r["id"] for r in rows],),
+            )
+            deleted = len(cur.fetchall())
+    return {"deleted": deleted, "items": rows}
+
+
+def _check_ipv4(value: str) -> str:
+    try:
+        addr = ipaddress.ip_address(value.strip())
+    except ValueError:
+        raise HTTPException(status_code=422, detail=f"'{value}' is not a valid IP address")
+    if addr.version != 4:
+        raise HTTPException(status_code=422, detail="Only IPv4 addresses are supported")
+    return str(addr)
+
+
+def _scan_in_flight() -> int:
+    return query(
+        "SELECT count(*) AS n FROM scan_jobs WHERE status IN ('running', 'pending')", one=True
+    )["n"]
+
+
+def _prune_where(req: PruneRequest) -> tuple[str, list]:
+    clauses = ["last_seen < now() - make_interval(days => %s)"]
+    params: list = [req.older_than_days]
+    if not req.include_alive:
+        clauses.append("NOT alive")
+    return "WHERE " + " AND ".join(clauses), params
 
 
 def _where(q: str | None, alive: bool | None):
@@ -170,6 +314,147 @@ def export_assets(
     )
 
 
+@router.post("/bulk-delete")
+def bulk_delete(body: BulkDeleteRequest, user: dict = Depends(current_user)):
+    """Remove selected assets. Returns exactly what was removed."""
+    if not body.ids:
+        raise HTTPException(status_code=422, detail="No assets selected")
+    if len(body.ids) > MAX_BULK_DELETE:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Select at most {MAX_BULK_DELETE} assets, or prune by age instead",
+        )
+    return remove_assets(body.ids, "bulk", user["id"])
+
+
+@router.post("/prune-preview")
+def prune_preview(body: PruneRequest, user: dict = Depends(current_user)):
+    """Show what a prune would remove before anything is deleted."""
+    if body.older_than_days < 1 or body.older_than_days > 3650:
+        raise HTTPException(status_code=422, detail="older_than_days must be between 1 and 3650")
+    where, params = _prune_where(body)
+    count = query(f"SELECT count(*) AS n FROM ip_assets a {where}", params, one=True)["n"]
+    items = query(
+        f"""SELECT a.id, host(a.ip) AS ip, a.mac, a.hostname, a.os_guess, a.alive, a.last_seen
+            FROM ip_assets a {where} ORDER BY a.ip::inet LIMIT %s""",
+        params + [MAX_REMOVAL_PREVIEW],
+    )
+    return {
+        "count": count,
+        "older_than_days": body.older_than_days,
+        "include_alive": body.include_alive,
+        "items": items,
+    }
+
+
+@router.post("/prune")
+def prune(body: PruneRequest, user: dict = Depends(current_user)):
+    """Bulk-remove stale assets, typically devices that have been taken away."""
+    if body.older_than_days < 1 or body.older_than_days > 3650:
+        raise HTTPException(status_code=422, detail="older_than_days must be between 1 and 3650")
+    if _scan_in_flight():
+        raise HTTPException(
+            status_code=409,
+            detail="A scan is running; pruning mid-scan races with the worker re-inserting rows",
+        )
+    where, params = _prune_where(body)
+    ids = [r["id"] for r in query(f"SELECT a.id FROM ip_assets a {where}", params)]
+    result = remove_assets(ids, "prune", user["id"])
+    # The count is always exact; the list stays bounded so a large prune does not
+    # drag tens of thousands of rows through the response.
+    return {
+        "deleted": result["deleted"],
+        "items": result["items"][:MAX_REMOVAL_PREVIEW],
+        "items_truncated": result["deleted"] > MAX_REMOVAL_PREVIEW,
+        "older_than_days": body.older_than_days,
+        "include_alive": body.include_alive,
+    }
+
+
+@router.get("/suppressions")
+def list_suppressions(user: dict = Depends(current_user)):
+    """The ignore list, with detections the scanner hid because of it."""
+    return {
+        "items": query(
+            """
+            SELECT host(s.ip) AS ip, s.reason, s.source, s.created_at,
+                   s.last_detected_at, s.detected_count, u.username AS created_by
+            FROM suppressed_ips s
+            LEFT JOIN users u ON u.id = s.created_by
+            ORDER BY s.created_at DESC
+            """
+        )
+    }
+
+
+@router.post("/suppress-ip")
+def suppress_ip(body: SuppressRequest, user: dict = Depends(current_user)):
+    """Ignore an address that has no asset row yet (e.g. a phantom host)."""
+    ip = _check_ipv4(body.ip)
+    with transaction() as conn:
+        with conn.cursor() as cur:
+            _suppress_cur(cur, ip, body.reason, user["id"])
+    return {"suppressed": ip}
+
+
+@router.delete("/suppressions/{ip}")
+def remove_suppression(ip: str, user: dict = Depends(current_user)):
+    """Stop ignoring an address. The device reappears on the next scan of its /24."""
+    addr = _check_ipv4(ip)
+    gone = execute(
+        "DELETE FROM suppressed_ips WHERE ip = %s::inet RETURNING host(ip)",
+        (addr,),
+        returning="host",
+    )
+    if gone is None:
+        raise HTTPException(status_code=404, detail=f"'{addr}' is not suppressed")
+    return {"unsuppressed": gone}
+
+
+@router.get("/deleted")
+def list_deleted(
+    user: dict = Depends(current_user),
+    q: str | None = None,
+    limit: int = Query(default=50, le=500),
+    offset: int = Query(default=0, ge=0),
+):
+    """Removal history: what came out of the inventory, when, and why."""
+    where, params = _where_deleted(q)
+    total = query(f"SELECT count(*) AS n FROM deleted_assets d {where}", params, one=True)["n"]
+    rows = query(f"{SELECT_DELETED} {where} ORDER BY d.deleted_at DESC LIMIT %s OFFSET %s",
+                 params + [limit, offset])
+    return {"total": total, "items": rows}
+
+
+@router.get("/deleted/export")
+def export_deleted(user: dict = Depends(current_user), q: str | None = None):
+    where, params = _where_deleted(q)
+    rows = query(f"{SELECT_DELETED} {where} ORDER BY d.deleted_at DESC", params)
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        ["ip", "mac", "vendor", "hostname", "os", "services", "first_seen", "last_seen",
+         "removed_at", "removed_by", "reason"]
+    )
+    for d in rows:
+        writer.writerow(
+            [
+                d["ip"], d["mac"] or "", d["vendor"] or "", d["hostname"] or "",
+                d["os_guess"] or "", d["services"] or "",
+                d["first_seen"].isoformat() if d["first_seen"] else "",
+                d["last_seen"].isoformat() if d["last_seen"] else "",
+                d["deleted_at"].isoformat() if d["deleted_at"] else "",
+                d["deleted_by"] or "", d["reason"],
+            ]
+        )
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M")
+    return Response(
+        content=buf.getvalue().encode("utf-8-sig"),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="ipasset-removed-{stamp}.csv"'},
+    )
+
+
 @router.get("/{asset_id}")
 def get_asset(asset_id: int, user: dict = Depends(current_user)):
     asset = query(
@@ -186,3 +471,31 @@ def get_asset(asset_id: int, user: dict = Depends(current_user)):
         (asset_id,),
     )
     return asset
+
+
+@router.delete("/{asset_id}")
+def delete_asset(asset_id: int, user: dict = Depends(current_user)):
+    """Remove one asset from the inventory.
+
+    A device that is still answering will come back on the next sweep of its
+    /24 — that is the scan doing its job. Use /suppress to keep an address out.
+    """
+    result = remove_assets([asset_id], "manual", user["id"])
+    if not result["deleted"]:
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return result
+
+
+@router.post("/{asset_id}/suppress")
+def suppress_asset(asset_id: int, body: ReasonRequest, user: dict = Depends(current_user)):
+    """Remove an asset and ignore its address, so it stays removed."""
+    with transaction() as conn:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(SELECT_FOR_REMOVAL, ([asset_id],))
+            rows = [dict(r) for r in cur.fetchall()]
+            if not rows:
+                raise HTTPException(status_code=404, detail="Asset not found")
+            _snapshot_removals(cur, rows, "suppress", user["id"])
+            cur.execute("DELETE FROM ip_assets WHERE id = %s", (asset_id,))
+            _suppress_cur(cur, rows[0]["ip"], body.reason, user["id"])
+    return {"deleted": 1, "suppressed": rows[0]["ip"], "items": rows}

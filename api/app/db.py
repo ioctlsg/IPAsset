@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+
 import psycopg2
 import psycopg2.extras
 from psycopg2.pool import ThreadedConnectionPool
@@ -39,6 +41,26 @@ def execute(sql: str, params=None, returning: str | None = None):
                 result = row[0] if row else None
         conn.commit()
         return result
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        _pool.putconn(conn)
+
+
+@contextmanager
+def transaction():
+    """One connection, one commit — for writes that must land together.
+
+    query()/execute() commit per statement, which is wrong for remove_assets():
+    a snapshot that commits without its DELETE leaves a phantom history row,
+    and a DELETE without its snapshot destroys the record. Yields the raw
+    connection so the caller can drive one cursor across several statements.
+    """
+    conn = _pool.getconn()
+    try:
+        yield conn
+        conn.commit()
     except Exception:
         conn.rollback()
         raise
