@@ -45,6 +45,19 @@
         <option value="true">Alive only</option>
         <option value="false">Not seen recently</option>
       </select>
+      <select id="asset-device" title="Filter by what the scanner thinks the device is">
+        <option value="">Any device type</option>
+        <option value="camera">Cameras + NVRs</option>
+        <option value="possible">Possible cameras</option>
+        <option value="ip_camera">Cameras only</option>
+        <option value="nvr_dvr">NVR / DVR only</option>
+        <option value="printer">Printers</option>
+        <option value="voip_device">VoIP phones</option>
+        <option value="network_gear">Network gear</option>
+        <option value="media_server">Media / NAS</option>
+        <option value="host">Computers</option>
+        <option value="unknown">Not classified</option>
+      </select>
       <button id="asset-refresh" class="ghost">Refresh</button>
       <button id="asset-export" class="ghost">Export CSV</button>
       <button id="asset-delete" class="danger" disabled>Delete selected</button>
@@ -59,6 +72,7 @@
         <thead><tr>
           <th class="sortable" data-snet="subnet">Subnet <span class="arr"></span></th>
           <th class="sortable" data-snet="alive">Alive <span class="arr"></span></th>
+          <th class="sortable" data-snet="cameras" title="Assets the scanner classified as a camera or NVR">Cameras <span class="arr"></span></th>
           <th class="sortable" data-snet="total">Assets <span class="arr"></span></th>
           <th class="sortable" data-snet="last_seen">Last seen <span class="arr"></span></th>
           <th></th>
@@ -78,6 +92,7 @@
           <th class="sortable" data-sort="ip">IP <span class="arr"></span></th>
           <th>MAC</th>
           <th class="sortable" data-sort="vendor">Vendor <span class="arr"></span></th>
+          <th class="sortable" data-sort="device" title="What the scanner thinks this is, from the MAC vendor (OUI), RTSP and camera ports, and service banners. Hover a value for the reasons.">Device <span class="arr"></span></th>
           <th class="sortable" data-sort="hostname">Hostname <span class="arr"></span></th>
           <th>Services</th>
           <th class="sortable" data-sort="os">OS <span class="arr"></span></th>

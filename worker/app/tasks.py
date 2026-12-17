@@ -10,12 +10,60 @@ import logging
 from .celery_app import app
 from .config import settings
 from .db import execute, get_conn, query
-from .nmap_runner import discover, version_detect
+from .device_class import CAMERA_CLASSES, banner_ports, classify, is_camera_candidate
+from .nmap_runner import discover, probe_camera_ports, version_detect
 from .vendors import vendor_from_mac
 
 log = logging.getLogger("ipasset.worker")
 
 TASK_NAME = "app.tasks.scan_subnet"
+
+# An asset's classification is only replaced by a better look at the same device.
+# A sweep that reached no ports has no verdict, and must not erase the camera
+# identified last week; a *changed* MAC means the device itself was swapped, so
+# whatever it says wins. classify() always sets all three columns together.
+_MAC_SWAPPED = "(EXCLUDED.mac IS NOT NULL AND ip_assets.mac IS DISTINCT FROM EXCLUDED.mac)"
+_FRESH_VERDICT = (
+    "(EXCLUDED.device_class IS NOT NULL AND (COALESCE(EXCLUDED.device_confidence, 0) >="
+    f" COALESCE(ip_assets.device_confidence, 0) OR {_MAC_SWAPPED}))"
+)
+DEVICE_COLUMNS = ("device_class", "device_confidence", "device_evidence")
+
+
+def _adopt(col: str) -> str:
+    return (
+        f"{col} = CASE"
+        f" WHEN {_MAC_SWAPPED} THEN EXCLUDED.{col}"
+        f" WHEN {_FRESH_VERDICT} THEN EXCLUDED.{col}"
+        f" ELSE ip_assets.{col} END"
+    )
+
+
+def _merge_ports(host: dict, extra: dict) -> None:
+    """Fold one scan pass into what is already known about a host.
+
+    Later passes add evidence; they never blank a field they did not observe. A
+    port seen open by any pass stays open, because "the second scan did not
+    probe it" and "the port closed" look identical in nmap output and only one of
+    them is worth losing an asset's service for.
+    """
+    by_key = {(p["port"], p["protocol"]): p for p in host["ports"]}
+    for p in extra.get("ports", []):
+        cur = by_key.get((p["port"], p["protocol"]))
+        if cur is None:
+            host["ports"].append(p)
+            by_key[(p["port"], p["protocol"])] = p
+            continue
+        for key in ("state", "service", "product", "version", "devicetype", "extrainfo"):
+            if p.get(key) and not cur.get(key):
+                cur[key] = p[key]
+        if (p.get("state") or "").lower() == "open":
+            cur["state"] = "open"
+        cur.setdefault("scripts", {}).update(p.get("scripts") or {})
+    host["scripts"] = {**(host.get("scripts") or {}), **(extra.get("scripts") or {})}
+    for key in ("mac", "mac_vendor", "hostname", "os_guess"):
+        if extra.get(key) and not host.get(key):
+            host[key] = extra[key]
 
 
 def _upsert_assets(job_id: int, hosts: list[dict]) -> int:
@@ -24,22 +72,31 @@ def _upsert_assets(job_id: int, hosts: list[dict]) -> int:
     try:
         with conn.cursor() as cur:
             for h in hosts:
+                device = h.get("device") or {}
                 cur.execute(
                     """
-                    INSERT INTO ip_assets (ip, mac, vendor, hostname, os_guess, alive, last_seen, last_job_id)
-                    VALUES (%s::inet, %s, %s, %s, %s, TRUE, now(), %s)
+                    INSERT INTO ip_assets (ip, mac, vendor, hostname, os_guess, alive, last_seen,
+                                           last_job_id, device_class, device_confidence, device_evidence)
+                    VALUES (%s::inet, %s, %s, %s, %s, TRUE, now(), %s, %s, %s, %s)
                     ON CONFLICT (ip) DO UPDATE SET
                         last_seen = now(),
                         alive = TRUE,
                         mac = COALESCE(EXCLUDED.mac, ip_assets.mac),
+                        -- The vendor comes from the MAC prefix, so it is a lookup
+                        -- rather than a guess: a corrected MAC deserves a
+                        -- corrected vendor instead of the first answer forever.
                         vendor = COALESCE(EXCLUDED.vendor, ip_assets.vendor),
                         hostname = COALESCE(EXCLUDED.hostname, ip_assets.hostname),
                         os_guess = COALESCE(EXCLUDED.os_guess, ip_assets.os_guess),
-                        last_job_id = EXCLUDED.last_job_id
+                        last_job_id = EXCLUDED.last_job_id,
+                        """
+                    + ", ".join(_adopt(col) for col in DEVICE_COLUMNS)
+                    + """
                     RETURNING id
                     """,
-                    (h["ip"], h.get("mac"), vendor_from_mac(h.get("mac")), h.get("hostname"),
-                     h.get("os_guess"), job_id),
+                    (h["ip"], h.get("mac"), h.get("vendor"), h.get("hostname"),
+                     h.get("os_guess"), job_id, device.get("device_class"),
+                     device.get("device_confidence"), device.get("device_evidence")),
                 )
                 asset_id = cur.fetchone()[0]
                 for p in h.get("ports", []):
@@ -184,13 +241,40 @@ def scan_subnet(self, subnet_task_id: int) -> None:
                 raw_ok=reliable,
                 os_min_accuracy=settings.OS_MIN_ACCURACY,
             ):
-                merged = by_ip.setdefault(h["ip"], {**h, "ports": []})
-                merged["ports"] = h["ports"]  # version-detect results win
-                for key in ("mac", "hostname", "os_guess"):
-                    if h.get(key) and not merged.get(key):
-                        merged[key] = h[key]
+                _merge_ports(by_ip.setdefault(h["ip"], {"ip": h["ip"], "ports": []}), h)
+
+        # Camera pass: brand-private ports and page titles, camera candidates only,
+        # so a /24 of laptops never sees an HTTP request from us.
+        candidates = [ip for ip, h in by_ip.items() if is_camera_candidate(h)]
+        if candidates and settings.CAMERA_PROBE:
+            # The configured brand ports, plus each candidate's open web/RTSP
+            # ports — that is where a page title or RTSP banner can be read.
+            parts = [p.strip() for p in (settings.CAMERA_PORTS or "").split(",") if p.strip()]
+            parts += [str(p) for p in sorted({p for ip in candidates for p in banner_ports(by_ip[ip])})]
+            spec = ",".join(dict.fromkeys(parts))
+            log.info("%s: probing %d camera candidate(s) on ports %s", subnet, len(candidates), spec)
+            for h in probe_camera_ports(
+                candidates,
+                settings.SCAN_TIMING,
+                spec,
+                settings.CAMERA_SCRIPTS,
+                settings.VERSION_BATCH_SIZE,
+                settings.CAMERA_TIMEOUT_SECONDS,
+                host_timeout=settings.CAMERA_HOST_TIMEOUT_SECONDS,
+                raw_ok=reliable,
+            ):
+                _merge_ports(by_ip.setdefault(h["ip"], {"ip": h["ip"], "ports": []}), h)
 
         final_hosts = list(by_ip.values())
+        for h in final_hosts:
+            # Vendor is an OUI lookup on the MAC; nmap's own annotation is the
+            # fallback so a prefix missing from our table is not lost.
+            h["vendor"] = vendor_from_mac(h.get("mac")) or h.get("mac_vendor")
+            h["device"] = classify(h, settings.DEVICE_MIN_CONFIDENCE)
+        cameras = sum(
+            1 for h in final_hosts if (h["device"] or {}).get("device_class") in CAMERA_CLASSES
+        )
+
         _upsert_assets(job["id"], final_hosts)
         _note_suppressed(hidden)
         if reliable:
@@ -199,22 +283,25 @@ def scan_subnet(self, subnet_task_id: int) -> None:
             seen = [h["ip"] for h in final_hosts] + [h["ip"] for h in hidden]
             _mark_unseen_dead(subnet, seen)
 
+        counters = {"live_hosts": len(final_hosts), "suppressed": len(hidden), "cameras": cameras}
         try:
             execute(
-                "UPDATE subnet_tasks SET status = 'done', live_hosts = %s, suppressed = %s,"
-                " finished_at = now() WHERE id = %s",
-                (len(final_hosts), len(hidden), subnet_task_id),
+                "UPDATE subnet_tasks SET status = 'done', "
+                + ", ".join(f"{col} = %s" for col in counters)
+                + ", finished_at = now() WHERE id = %s",
+                (*counters.values(), subnet_task_id),
             )
         except Exception:
-            # The api adds this column on startup; a worker upgraded ahead of it
+            # The api adds these columns on startup; a worker upgraded ahead of it
             # must still record the sweep instead of failing the /24.
-            log.warning("subnet_tasks.suppressed unavailable; recording live_hosts only")
+            log.warning("subnet_tasks counter columns unavailable; recording live_hosts only")
             execute(
                 "UPDATE subnet_tasks SET status = 'done', live_hosts = %s, finished_at = now() WHERE id = %s",
                 (len(final_hosts), subnet_task_id),
             )
         log.info(
-            "Scanned %s: %d live hosts (%d hidden by suppression list)", subnet, len(final_hosts), len(hidden)
+            "Scanned %s: %d live hosts, %d classified as CCTV (%d hidden by suppression list)",
+            subnet, len(final_hosts), cameras, len(hidden),
         )
     except Exception as exc:
         log.exception("Scan of %s failed", subnet)

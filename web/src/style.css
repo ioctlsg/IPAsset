@@ -103,6 +103,12 @@ tbody tr:hover { background: rgba(77, 163, 255, 0.06); }
 .badge.ok { color: var(--ok); }
 .badge.off { color: var(--off); }
 .badge.run { color: var(--run); }
+/* Device classification: a confirmed camera is a fact you can put in a report,
+   a "possible" one is a job to go and look at, so they must not look alike. */
+.badge.cam { color: var(--ok); }
+.badge.cam.maybe { color: var(--run); }
+.badge.dev { color: var(--muted); }
+.warn { color: var(--run); }
 
 .bar { width: 160px; height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; margin-bottom: 4px; }
 .fill { height: 100%; background: var(--accent); }

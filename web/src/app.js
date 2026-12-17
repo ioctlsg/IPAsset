@@ -89,12 +89,47 @@ function esc(v) {
 function badge(ok, textYes, textNo) {
   return `<span class="badge ${ok ? "ok" : "off"}">${ok ? textYes : textNo}</span>`;
 }
+
+/* Device classification, as decided by the scanner (worker/app/device_class.py).
+   Keep these two in step with CAMERA_CLASSES / CAMERA_CONFIRMED in
+   api/app/routers/assets.py. */
+const DEVICE_LABELS = {
+  ip_camera: "Camera",
+  nvr_dvr: "NVR/DVR",
+  printer: "Printer",
+  voip_device: "Phone",
+  network_gear: "Network",
+  media_server: "Media",
+  host: "Computer",
+};
+const CAMERA_CONFIRMED = 60;
+const CAMERA_CLASS_SET = ["ip_camera", "nvr_dvr"];
+
+function deviceBadge(a) {
+  if (!a.device_class) return '<span class="muted">—</span>';
+  const label = DEVICE_LABELS[a.device_class] || a.device_class;
+  const conf = a.device_confidence == null ? 0 : a.device_confidence;
+  const video = CAMERA_CLASS_SET.includes(a.device_class);
+  // A one-signal "camera" must not look as certain as a three-signal one: a
+  // wrong 40% is a walk-over-and-look item, not an entry in the camera register.
+  const kind = video ? (conf >= CAMERA_CONFIRMED ? "cam" : "cam maybe") : "dev";
+  const why = a.device_evidence || "No evidence recorded";
+  return `<span class="badge ${kind}" title="${esc(why)}">${esc(label)} ${conf}%</span>`;
+}
+
+function cameraNote(count) {
+  if (!count) return "";
+  return ` <span class="warn">including ${count} CCTV device${count === 1 ? "" : "s"}</span>`;
+}
+
 function filters() {
   const q = encodeURIComponent($("#asset-search").value.trim());
   const alive = $("#asset-alive").value;
+  const device = $("#asset-device").value;
   let s = "";
   if (q) s += "&q=" + q;
   if (alive) s += "&alive=" + alive;
+  if (device) s += "&device=" + device;
   return s;
 }
 function setArrows(tableSel, active) {
@@ -143,6 +178,7 @@ async function refreshSubnets() {
         (s) => `<tr class="clickable" data-subnet="${esc(s.subnet)}">
         <td class="mono strong">${esc(s.subnet)}</td>
         <td>${s.alive} / ${s.total}</td>
+        <td>${s.cameras ? `<span class="badge cam" title="${esc(s.cameras)} CCTV device(s) in this /24">${s.cameras}</span>` : '<span class="muted">—</span>'}</td>
         <td>${s.total}</td>
         <td class="small">${fmtTime(s.last_seen)}</td>
         <td><button class="ghost">View →</button></td>
@@ -180,11 +216,12 @@ async function refreshAssets() {
     const tbody = $("#assets-table tbody");
     tbody.innerHTML = data.items
       .map(
-        (a) => `<tr data-id="${a.id}" data-ip="${esc(a.ip)}">
+        (a) => `<tr data-id="${a.id}" data-ip="${esc(a.ip)}" data-device="${esc(a.device_class || "")}">
         <td class="chk"><input type="checkbox" class="row-sel" aria-label="Select ${esc(a.ip)}"></td>
         <td class="mono">${esc(a.ip)}</td>
         <td class="mono">${esc(a.mac)}</td>
         <td>${esc(a.vendor)}</td>
+        <td>${deviceBadge(a)}</td>
         <td>${esc(a.hostname)}</td>
         <td class="mono small">${esc(a.services)}</td>
         <td>${esc(a.os_guess)}</td>
@@ -210,6 +247,8 @@ function renderStats(s) {
   $("#stats").innerHTML = [
     ["Assets known", s.total_assets],
     ["Alive", s.alive_assets],
+    ["Cameras", s.camera_assets],
+    ["Possible cameras", s.possible_cameras],
     ["Ignored", s.suppressed_assets],
     ["Removed", s.removed_assets],
     ["Scans running", s.jobs_running],
@@ -271,6 +310,11 @@ $("#asset-search").addEventListener("keydown", (e) => {
   }
 });
 $("#asset-alive").addEventListener("change", () => {
+  page = snetPage = 0;
+  clearSelection();
+  refreshAssetView();
+});
+$("#asset-device").addEventListener("change", () => {
   page = snetPage = 0;
   clearSelection();
   refreshAssetView();
@@ -393,9 +437,12 @@ function afterRemoval(result, summary) {
 function confirmDeleteRows(rows) {
   const list = rows.slice(0, 10).map((r) => r.ip).join(", ");
   const more = rows.length > 10 ? ` and ${rows.length - 10} more` : "";
+  const cams = rows.filter((r) => CAMERA_CLASS_SET.includes(r.device)).length;
   openModal({
     title: `Remove ${rows.length} asset${rows.length === 1 ? "" : "s"}?`,
     body: `<p class="mono">${esc(list)}${esc(more)}</p>
+      ${cams ? `<p class="warn"><b>${cams}</b> of these ${cams === 1 ? "is" : "are"} classified as CCTV.
+      Removing one takes it out of the camera count too.</p>` : ""}
       <p class="muted">Devices still on the network come back on the next scan of their /24.
       Use <b>Ignore</b> for a phantom that keeps returning. Every removal is kept in Removed history.</p>`,
     okLabel: "Remove",
@@ -437,7 +484,7 @@ $("#assets-table").addEventListener("change", (e) => {
   if (!box) return;
   const tr = box.closest("tr");
   const id = Number(tr.dataset.id);
-  if (box.checked) selected.set(id, tr.dataset.ip);
+  if (box.checked) selected.set(id, { ip: tr.dataset.ip, device: tr.dataset.device });
   else selected.delete(id);
   syncSelection();
 });
@@ -445,7 +492,7 @@ $("#sel-all").addEventListener("change", (e) => {
   document.querySelectorAll("#assets-table .row-sel").forEach((box) => {
     const tr = box.closest("tr");
     const id = Number(tr.dataset.id);
-    if (e.target.checked) selected.set(id, tr.dataset.ip);
+    if (e.target.checked) selected.set(id, { ip: tr.dataset.ip, device: tr.dataset.device });
     else selected.delete(id);
   });
   syncSelection();
@@ -456,10 +503,10 @@ $("#assets-table").addEventListener("click", (e) => {
   const tr = btn.closest("tr");
   const id = Number(tr.dataset.id);
   if (btn.dataset.act === "ignore") confirmIgnore(id, tr.dataset.ip);
-  else confirmDeleteRows([{ id, ip: tr.dataset.ip }]);
+  else confirmDeleteRows([{ id, ip: tr.dataset.ip, device: tr.dataset.device }]);
 });
 $("#asset-delete").addEventListener("click", () => {
-  const rows = [...selected].map(([id, ip]) => ({ id, ip }));
+  const rows = [...selected].map(([id, v]) => ({ id, ip: v.ip, device: v.device }));
   if (rows.length) confirmDeleteRows(rows);
 });
 
@@ -510,7 +557,8 @@ function confirmPrune(r) {
         method: "POST",
         body: JSON.stringify({ older_than_days: r.older_than_days, include_alive: r.include_alive }),
       });
-      afterRemoval(res, `Pruned ${res.deleted} stale asset${res.deleted === 1 ? "" : "s"}`);
+      const cams = res.cameras ? `, ${res.cameras} CCTV device${res.cameras === 1 ? "" : "s"}` : "";
+      afterRemoval(res, `Pruned ${res.deleted} stale asset${res.deleted === 1 ? "" : "s"}${cams}`);
     },
   });
 }
@@ -527,7 +575,7 @@ function pruneSummary(r) {
   const more = r.count > r.items.length ? ` … (${r.count} total)` : "";
   return `<p><b>${r.count}</b> asset${r.count === 1 ? "" : "s"} not seen in ${r.older_than_days} day${
     r.older_than_days === 1 ? "" : "s"
-  }${r.include_alive ? " (including alive)" : ""}.</p>
+  }${r.include_alive ? " (including alive)" : ""}.${cameraNote(r.cameras)}</p>
     <p class="mono small">${esc(shown)}${esc(more)}</p>`;
 }
 
@@ -581,6 +629,7 @@ async function openRemoved() {
         (h) => `<tr>
         <td class="mono">${esc(h.ip)}</td>
         <td class="mono small">${esc(h.mac)}</td>
+        <td>${deviceBadge(h)}</td>
         <td>${esc(h.hostname)}</td>
         <td>${esc(h.reason)}</td>
         <td class="small">${fmtTime(h.deleted_at)}</td>
@@ -593,8 +642,8 @@ async function openRemoved() {
       body: `<p class="muted">History of everything taken out of the inventory, so a removal stays
         auditable and the CSV proves what was where.</p>
         <p><button id="removed-export" class="ghost">Export removed CSV</button></p>
-        <table><thead><tr><th>IP</th><th>MAC</th><th>Hostname</th><th>Reason</th><th>Removed</th><th>By</th></tr></thead>
-        <tbody>${rows || '<tr><td colspan="6" class="muted">Nothing has been removed yet.</td></tr>'}</tbody></table>`,
+        <table><thead><tr><th>IP</th><th>MAC</th><th>Device</th><th>Hostname</th><th>Reason</th><th>Removed</th><th>By</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="7" class="muted">Nothing has been removed yet.</td></tr>'}</tbody></table>`,
     });
     $("#removed-export").addEventListener("click", () => downloadCsv("/assets/deleted/export", "ipasset-removed.csv"));
   } catch (err) {
@@ -666,12 +715,16 @@ window.cancelScan = async (id) => {
 
 window.showSubnets = async (id) => {
   const job = await api(`/scans/${id}`);
-  $("#detail-title").textContent = `— job #${id} (${job.target_cidr})`;
+  // How many CCTV devices the sweep found is the reason most people ran it, so it
+  // goes in the heading and on each subnet's own chip rather than only in the API.
+  const cams = job.cameras ? ` · ${job.cameras} camera${job.cameras === 1 ? "" : "s"}` : "";
+  $("#detail-title").textContent = `— job #${id} (${job.target_cidr})${cams}`;
   $("#subnet-list").innerHTML = job.subnets
     .map(
       (t) => `<span class="chip ${esc(t.status)}" title="${esc(t.error)}">${esc(t.subnet)}${
-        t.live_hosts != null ? " · " + t.live_hosts : ""
-      }${t.suppressed ? " · " + t.suppressed + " ignored" : ""}</span>`
+        t.live_hosts != null ? " · " + t.live_hosts + " up" : ""
+      }${t.suppressed ? " · " + t.suppressed + " ignored" : ""}${
+        t.cameras ? " · " + t.cameras + " camera" + (t.cameras === 1 ? "" : "s") : ""}</span>`
     )
     .join("");
   $("#scan-detail").classList.remove("hidden");

@@ -54,15 +54,34 @@ CREATE INDEX IF NOT EXISTS deleted_assets_deleted_at_idx ON deleted_assets (dele
 ALTER TABLE subnet_tasks ADD COLUMN IF NOT EXISTS suppressed INT NOT NULL DEFAULT 0;
 """
 
+# Same story as REMOVAL_DDL: db/init/ is skipped on an existing volume, so the
+# classification columns are re-applied on boot. Keep in step with
+# db/init/03-device.sql.
+DEVICE_DDL = """
+ALTER TABLE ip_assets ADD COLUMN IF NOT EXISTS device_class      TEXT;
+ALTER TABLE ip_assets ADD COLUMN IF NOT EXISTS device_confidence SMALLINT;
+ALTER TABLE ip_assets ADD COLUMN IF NOT EXISTS device_evidence   TEXT;
+CREATE INDEX IF NOT EXISTS ip_assets_device_class_idx ON ip_assets (device_class);
+ALTER TABLE subnet_tasks ADD COLUMN IF NOT EXISTS cameras INT NOT NULL DEFAULT 0;
+ALTER TABLE deleted_assets ADD COLUMN IF NOT EXISTS device_class      TEXT;
+ALTER TABLE deleted_assets ADD COLUMN IF NOT EXISTS device_confidence SMALLINT;
+ALTER TABLE deleted_assets ADD COLUMN IF NOT EXISTS device_evidence   TEXT;
+"""
+
 
 def ensure_removal_schema() -> None:
     db.execute(REMOVAL_DDL)
+
+
+def ensure_device_schema() -> None:
+    db.execute(DEVICE_DDL)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_pool()
     ensure_removal_schema()
+    ensure_device_schema()
     seed_admin()
     yield
 
@@ -81,9 +100,21 @@ def health():
 
 @app.get("/api/stats", dependencies=[Depends(current_user)])
 def stats():
+    cams = db.query(
+        "SELECT"
+        " count(*) FILTER (WHERE device_class = ANY(%s) AND device_confidence >= %s) AS cameras,"
+        " count(*) FILTER (WHERE device_class = ANY(%s) AND device_confidence < %s) AS possible"
+        " FROM ip_assets",
+        (list(assets.CAMERA_CLASSES), assets.CAMERA_CONFIRMED,
+         list(assets.CAMERA_CLASSES), assets.CAMERA_CONFIRMED),
+        one=True,
+    )
     return {
         "total_assets": db.query("SELECT count(*) AS n FROM ip_assets", one=True)["n"],
         "alive_assets": db.query("SELECT count(*) AS n FROM ip_assets WHERE alive", one=True)["n"],
+        # Separated because "6 cameras, 3 unconfirmed" is actionable and "9" is not.
+        "camera_assets": cams["cameras"],
+        "possible_cameras": cams["possible"],
         "jobs_running": db.query("SELECT count(*) AS n FROM scan_jobs WHERE status = 'running'", one=True)["n"],
         "jobs_completed": db.query("SELECT count(*) AS n FROM scan_jobs WHERE status = 'completed'", one=True)["n"],
         "last_scan_at": db.query("SELECT max(finished_at) AS t FROM scan_jobs", one=True)["t"],
